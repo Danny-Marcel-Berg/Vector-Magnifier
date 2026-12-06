@@ -18,7 +18,19 @@ public sealed class CameraController
     public const float MinZoom = 1.0f;
     public const float MaxZoom = 60.0f;
 
-    private static readonly float[] BaseZoomSteps = [1.0f, 2.0f, 4.0f, 8.0f, 10.0f, 12.0f];
+    public static readonly float[] AllZoomSteps =
+    [
+        1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 10.0f, 12.0f,
+        16.0f, 20.0f, 24.0f, 28.0f, 32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f
+    ];
+
+    public static readonly float[] DefaultZoomSteps =
+    [
+        1.0f, 2.0f, 4.0f, 8.0f, 10.0f, 12.0f,
+        16.0f, 20.0f, 24.0f, 28.0f, 32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f
+    ];
+
+    private float[] _enabledZoomSteps = [.. DefaultZoomSteps];
 
     private const float PanSmoothingSpeed = 85.0f;
     private const float ZoomSmoothingSpeed = 52.0f;
@@ -34,6 +46,10 @@ public sealed class CameraController
     public float TargetZoom { get; private set; } = 1.0f;
     private bool _centerUntilSettled;
     private bool _centerExplicitTarget;
+    private bool _zoomAnchoring;
+    private bool _needsAnchorCapture;
+    private float _anchorScreenX;
+    private float _anchorScreenY;
 
     public bool IsAnimating
     {
@@ -41,7 +57,7 @@ public sealed class CameraController
         {
             lock (_stateLock)
             {
-                return MathF.Abs(TargetZoom - Zoom) > 0.001f || _centerUntilSettled;
+                return MathF.Abs(TargetZoom - Zoom) > 0.001f || _centerUntilSettled || _zoomAnchoring;
             }
         }
     }
@@ -69,36 +85,71 @@ public sealed class CameraController
         RecalculateMatrix();
     }
 
-    private static float GetZoomStepAt(int index)
+    /// <summary>Replaces the active list of zoom steps cycled by ZoomIn/ZoomOut.</summary>
+    public void SetEnabledZoomSteps(IEnumerable<float> steps)
     {
-        if (index < BaseZoomSteps.Length)
+        List<float> normalized = [];
+        foreach (float raw in steps)
         {
-            return BaseZoomSteps[index];
+            if (!float.IsFinite(raw))
+            {
+                continue;
+            }
+
+            float clamped = Math.Clamp(raw, MinZoom, MaxZoom);
+            if (!normalized.Any(s => MathF.Abs(s - clamped) <= 0.001f))
+            {
+                normalized.Add(clamped);
+            }
         }
 
-        return 12.0f + (index - (BaseZoomSteps.Length - 1)) * 4.0f;
+        normalized.Sort();
+        if (normalized.Count == 0)
+        {
+            normalized.Add(MinZoom);
+        }
+
+        lock (_stateLock)
+        {
+            _enabledZoomSteps = normalized.ToArray();
+        }
+    }
+
+    public float[] GetEnabledZoomSteps()
+    {
+        lock (_stateLock)
+        {
+            return [.. _enabledZoomSteps];
+        }
+    }
+
+    private void ActivateMouseAnchor()
+    {
+        _centerUntilSettled = false;
+        _centerExplicitTarget = false;
+        if (!_zoomAnchoring)
+        {
+            _zoomAnchoring = true;
+            _needsAnchorCapture = true;
+        }
     }
 
     public void ZoomIn()
     {
         lock (_stateLock)
         {
-            for (int i = 0; ; i++)
+            foreach (float step in _enabledZoomSteps)
             {
-                float step = GetZoomStepAt(i);
-                if (step >= MaxZoom)
-                {
-                    TargetZoom = MaxZoom;
-                    _centerUntilSettled = true;
-                    return;
-                }
                 if (step > TargetZoom + 0.01f)
                 {
-                    TargetZoom = Math.Clamp(step, MinZoom, MaxZoom);
-                    _centerUntilSettled = true;
+                    TargetZoom = step;
+                    ActivateMouseAnchor();
                     return;
                 }
             }
+
+            TargetZoom = _enabledZoomSteps[^1];
+            ActivateMouseAnchor();
         }
     }
 
@@ -106,24 +157,19 @@ public sealed class CameraController
     {
         lock (_stateLock)
         {
-            float prev = MinZoom;
-            for (int i = 0; ; i++)
+            for (int i = _enabledZoomSteps.Length - 1; i >= 0; i--)
             {
-                float step = GetZoomStepAt(i);
-                if (step >= TargetZoom - 0.01f)
+                float step = _enabledZoomSteps[i];
+                if (step < TargetZoom - 0.01f)
                 {
-                    TargetZoom = Math.Clamp(prev, MinZoom, MaxZoom);
-                    _centerUntilSettled = true;
-                    return;
-                }
-                prev = step;
-                if (step >= MaxZoom)
-                {
-                    TargetZoom = MaxZoom;
-                    _centerUntilSettled = true;
+                    TargetZoom = step;
+                    ActivateMouseAnchor();
                     return;
                 }
             }
+
+            TargetZoom = _enabledZoomSteps[0];
+            ActivateMouseAnchor();
         }
     }
 
@@ -132,7 +178,7 @@ public sealed class CameraController
         lock (_stateLock)
         {
             TargetZoom = Math.Clamp(TargetZoom * factor, MinZoom, MaxZoom);
-            _centerUntilSettled = true;
+            ActivateMouseAnchor();
         }
     }
 
@@ -142,6 +188,8 @@ public sealed class CameraController
         lock (_stateLock)
         {
             TargetZoom = Math.Clamp(zoom, MinZoom, MaxZoom);
+            _zoomAnchoring = false;
+            _needsAnchorCapture = false;
             _centerUntilSettled = true;
         }
     }
@@ -150,6 +198,8 @@ public sealed class CameraController
     {
         lock (_stateLock)
         {
+            _zoomAnchoring = false;
+            _needsAnchorCapture = false;
             _centerUntilSettled = true;
             _centerExplicitTarget = true;
         }
@@ -161,6 +211,8 @@ public sealed class CameraController
         {
             TargetZoom = MinZoom;
             Zoom = MinZoom;
+            _zoomAnchoring = false;
+            _needsAnchorCapture = false;
             _centerUntilSettled = false;
             _centerExplicitTarget = false;
             ClampFocus();
@@ -174,9 +226,28 @@ public sealed class CameraController
         {
             float dt = Math.Clamp(deltaTime, 0.0f, 0.033f);
 
-            // Smoothly interpolate zoom level
+            // Capture the cursor's current screen-space anchor BEFORE changing Zoom so zooming
+            // keeps the exact world point under the mouse cursor stationary on screen.
+            if (_zoomAnchoring && _needsAnchorCapture)
+            {
+                if (Zoom <= MinZoom + 0.001f)
+                {
+                    _anchorScreenX = Math.Clamp(mouseWorldX, 0.0f, ScreenWidth);
+                    _anchorScreenY = Math.Clamp(mouseWorldY, 0.0f, ScreenHeight);
+                }
+                else
+                {
+                    _anchorScreenX = Math.Clamp((mouseWorldX - FocusX) * Zoom + ScreenWidth * 0.5f, 0.0f, ScreenWidth);
+                    _anchorScreenY = Math.Clamp((mouseWorldY - FocusY) * Zoom + ScreenHeight * 0.5f, 0.0f, ScreenHeight);
+                }
+                _needsAnchorCapture = false;
+            }
+
+            // Smoothly interpolate zoom level logarithmically for perceptually uniform speed.
             float zoomAlpha = 1.0f - MathF.Exp(-ZoomSmoothingSpeed * dt);
-            Zoom = Math.Clamp(Zoom + (TargetZoom - Zoom) * zoomAlpha, MinZoom, MaxZoom);
+            float logZoom = MathF.Log(MathF.Max(Zoom, MinZoom));
+            float logTarget = MathF.Log(MathF.Max(TargetZoom, MinZoom));
+            Zoom = Math.Clamp(MathF.Exp(logZoom + (logTarget - logZoom) * zoomAlpha), MinZoom, MaxZoom);
             if (MathF.Abs(TargetZoom - Zoom) < 0.001f)
             {
                 Zoom = TargetZoom;
@@ -190,6 +261,19 @@ public sealed class CameraController
             float maxFocusX = MathF.Max(halfViewW, ScreenWidth - halfViewW);
             float minFocusY = halfViewH;
             float maxFocusY = MathF.Max(halfViewH, ScreenHeight - halfViewH);
+
+            if (_zoomAnchoring)
+            {
+                FocusX = Math.Clamp(mouseWorldX - (_anchorScreenX - ScreenWidth * 0.5f) / Zoom, minFocusX, maxFocusX);
+                FocusY = Math.Clamp(mouseWorldY - (_anchorScreenY - ScreenHeight * 0.5f) / Zoom, minFocusY, maxFocusY);
+                if (MathF.Abs(TargetZoom - Zoom) <= 0.001f)
+                {
+                    _zoomAnchoring = false;
+                }
+                ClampFocus();
+                RecalculateMatrix();
+                return;
+            }
 
             // Center onto cursor ONLY while zooming (or explicit FocusTracker jump);
             // once zoom settles, switch immediately to true edge-panning so the cursor moves

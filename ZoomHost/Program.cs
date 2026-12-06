@@ -29,6 +29,7 @@ internal static class Program
     private const uint WM_NCHITTEST = 0x0084;
     private static readonly nint HTTRANSPARENT = new(-1);
     private const uint WM_INPUT = 0x00FF;
+    private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_HOTKEY = 0x0312;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_RBUTTONDOWN = 0x0204;
@@ -43,18 +44,23 @@ internal static class Program
 
     private const uint MOD_ALT = 0x0001;
     private const uint MOD_CONTROL = 0x0002;
+    private const uint MOD_SHIFT = 0x0004;
     private const uint MOD_NOREPEAT = 0x4000;
 
+    private const int VK_SHIFT = 0x10;
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;
     private const uint VK_ESCAPE = 0x1B;
     private const uint VK_0 = 0x30;
+    private const uint VK_H = 0x48;
     private const uint VK_I = 0x49;
+    private const uint VK_S = 0x53;
     private const uint VK_NUMPAD0 = 0x60;
     private const uint VK_ADD = 0x6B;
     private const uint VK_SUBTRACT = 0x6D;
     private const uint VK_OEM_PLUS = 0xBB;
     private const uint VK_OEM_MINUS = 0xBD;
+    private const uint VK_OEM_102 = 0xE2;
 
     private const int HOTKEY_ZOOM_IN_MAIN = 1;
     private const int HOTKEY_ZOOM_IN_NUMPAD = 2;
@@ -66,6 +72,10 @@ internal static class Program
     private const int HOTKEY_ZOOM_RESET_CTRLALT_MAIN = 8;
     private const int HOTKEY_ZOOM_RESET_CTRLALT_NUMPAD = 9;
     private const int HOTKEY_INVERT_COLORS = 10;
+    private const int HOTKEY_ZOOM_IN_CTRL_LT = 11;
+    private const int HOTKEY_ZOOM_OUT_CTRL_SHIFT_LT = 12;
+    private const int HOTKEY_INVERT_BRIGHTNESS = 13;
+    private const int HOTKEY_TOGGLE_NVDA = 14;
 
     private const uint SPI_SETCURSORS = 0x0057;
     private const int SW_HIDE = 0;
@@ -94,17 +104,42 @@ internal static class Program
     private static CameraController? _camera;
     private static VectorRenderer? _renderer;
     private static FocusTracker? _focusTracker;
+    private static CursorShapeDetector? _cursorDetector;
+    private static NvdaManager? _nvdaManager;
     private static ControlPanelWindow? _controlPanel;
     private static bool _vectorTextEnabled = true;
-    private static bool _invertColors = false;
+    private static int _colorMode = 0;
+    private static int _mediaMode = 0;
     private static float _gammaBoost = 0.0f;
     private static float _edgeSmoothing = 0.0f;
     private static float _cursorSizeScale = 1.0f;
     private static bool _invertCursor = false;
     private static bool _cursorFocusEnabled = true;
+    private static bool _invertHotkeyRegistered;
+    private static bool _invertKeyDownLatched;
+    private static bool _invertBrightnessHotkeyRegistered;
+    private static bool _invertBrightnessKeyDownLatched;
+    private static bool _nvdaHotkeyRegistered;
+    private static bool _nvdaKeyDownLatched;
+    private static bool _ctrlLtZoomInRegistered;
+    private static bool _ctrlShiftLtZoomOutRegistered;
+    private static bool _ltKeyDownLatched;
     private static long _lastKeyboardOrClickTicks = 0;
+    private static long _lastZoomActionTicks = 0;
+    private static long _zoomActionGeneration = 0;
     private static int _isZoomedForHooks = 0;
+    private static int _mainThreadSleeping = 0;
     private static bool _running = true;
+
+    private const uint RID_INPUT = 0x10000003;
+    private const uint RIM_TYPEKEYBOARD = 1;
+    private const ushort RI_KEY_BREAK = 0x0001;
+
+    private static void NotifyUserZoomAction()
+    {
+        Volatile.Write(ref _lastZoomActionTicks, Environment.TickCount64);
+        Interlocked.Increment(ref _zoomActionGeneration);
+    }
 
     private static nint _mouseHook = nint.Zero;
     private static LowLevelHookProc? _mouseHookProc;
@@ -133,6 +168,23 @@ internal static class Program
         return GetCursorPos(out POINT fresh)
             ? (fresh.X - _captureOriginX, fresh.Y - _captureOriginY)
             : (_fallbackCursorWorldX, _fallbackCursorWorldY);
+    }
+
+    private static void WakeMainLoopIfSleeping()
+    {
+        if (Volatile.Read(ref _mainThreadSleeping) != 0 &&
+            Interlocked.Exchange(ref _mainThreadSleeping, 0) != 0)
+        {
+            PostThreadMessage(_mainThreadId, WM_NULL, nint.Zero, nint.Zero);
+        }
+    }
+
+    private static void ToggleColorFilterMode(ColorFilterMode targetMode)
+    {
+        _colorMode = _colorMode == (int)targetMode
+            ? (int)ColorFilterMode.Normal
+            : (int)targetMode;
+        _controlPanel?.SetColorMode(_colorMode);
     }
 
     [STAThread]
@@ -177,6 +229,7 @@ internal static class Program
 
         _camera = new CameraController(width, height);
         AppSettings settings = AppSettings.Load();
+        _camera.SetEnabledZoomSteps(settings.GetEffectiveZoomSteps());
 
         _hInstance = GetModuleHandle(null);
         nint hInstance = _hInstance;
@@ -258,6 +311,10 @@ internal static class Program
             using SharedMemoryRingBuffer ringBuffer = new(initializeHeader: true);
             using FocusTracker focusTracker = new(enabled: _cursorFocusEnabled);
             _focusTracker = focusTracker;
+            using CursorShapeDetector cursorDetector = new(onFallbackShapeChanged: WakeMainLoopIfSleeping);
+            _cursorDetector = cursorDetector;
+            NvdaManager nvdaManager = new();
+            _nvdaManager = nvdaManager;
             using VectorRenderer renderer = new(hwnd, capture, width, height);
             _renderer = renderer;
 
@@ -265,11 +322,11 @@ internal static class Program
 
             controlPanel = new ControlPanelWindow(
                 ownerHwnd: hwnd,
-                onZoomIn: () => _camera.ZoomIn(),
-                onZoomOut: () => _camera.ZoomOut(),
-                onResetZoom: () => _camera.ResetZoom(),
+                onZoomIn: () => { NotifyUserZoomAction(); _camera.ZoomIn(); },
+                onZoomOut: () => { NotifyUserZoomAction(); _camera.ZoomOut(); },
+                onResetZoom: () => { NotifyUserZoomAction(); _camera.ResetZoom(); },
                 onVectorTextToggled: enabled => _vectorTextEnabled = enabled,
-                onGammaChanged: boost => _gammaBoost = Math.Clamp(boost, 0.0f, 1.0f),
+                onGammaChanged: boost => _gammaBoost = Math.Clamp(boost, -0.5f, 1.0f),
                 onExitRequested: () =>
                 {
                     RestoreSystemCursor();
@@ -279,13 +336,16 @@ internal static class Program
                 onModalRenderFrame: () => renderStep?.Invoke(),
                 onEdgeSmoothingChanged: smoothing => _edgeSmoothing = Math.Clamp(smoothing, 0.0f, 1.0f),
                 onMouseSizeChanged: size => _cursorSizeScale = Math.Clamp(size, 0.5f, 3.0f),
-                onInvertColorsChanged: inverted => _invertColors = inverted,
+                onColorModeChanged: mode => _colorMode = Math.Clamp(mode, 0, 5),
+                onMediaModeChanged: mode => _mediaMode = Math.Clamp(mode, 0, 2),
                 onInvertCursorChanged: inverted => _invertCursor = inverted,
                 onCursorFocusChanged: enabled =>
                 {
                     _cursorFocusEnabled = enabled;
                     focusTracker.SetEnabled(enabled);
                 },
+                onEnabledZoomStepsChanged: steps => _camera.SetEnabledZoomSteps(steps),
+                nvdaManager: nvdaManager,
                 settings: settings);
             _controlPanel = controlPanel;
 
@@ -299,10 +359,16 @@ internal static class Program
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             controlPanel.EnsureTopmost();
 
+            if (settings.NvdaAutoStart)
+            {
+                _ = nvdaManager.SetEnabledAsync(true);
+            }
+
             using ProcessAutoInjector autoInjector = new(hwnd, controlPanel.WindowHandle);
             bool wasZoomTextActive = false;
             bool preferCaretFocus = false;
             long lastFocusSequence = -1;
+            long lastZoomGeneration = Volatile.Read(ref _zoomActionGeneration);
             int mouseAnchorX = int.MinValue;
             int mouseAnchorY = int.MinValue;
             int prevCursorScreenX = int.MinValue;
@@ -326,7 +392,9 @@ internal static class Program
             bool lastPresShowCursor = false;
             float lastPresCursorScale = float.NaN;
             bool lastPresInvertCursor = false;
-            bool lastPresInvertColors = false;
+            int lastPresColorMode = 0;
+            int lastPresMediaMode = 0;
+            VectorCursorShape lastPresCursorShape = VectorCursorShape.Arrow;
             float lastPresEdgeSmoothing = float.NaN;
             float lastPresGamma = float.NaN;
             bool lastPresVectorText = false;
@@ -334,6 +402,7 @@ internal static class Program
             CursorSmoother cursorSmoother = new();
             Stopwatch stopwatch = Stopwatch.StartNew();
             double lastSeconds = stopwatch.Elapsed.TotalSeconds;
+            double lastPresentSeconds = 0.0;
 
             void StepAndRenderFrame(bool allowIdleWait)
             {
@@ -344,7 +413,7 @@ internal static class Program
 
                 bool showZoomedCursor = camera.Zoom > 1.001f || camera.TargetZoom > 1.001f;
                 bool showVectorCursor = showZoomedCursor || _invertCursor || MathF.Abs(_cursorSizeScale - 1.0f) > 0.02f;
-                bool needsOverlay = showZoomedCursor || showVectorCursor || _invertColors;
+                bool needsOverlay = showZoomedCursor || showVectorCursor || _colorMode != 0;
 
                 focusTracker.SetActive(showZoomedCursor && _cursorFocusEnabled);
                 Volatile.Write(ref _isZoomedForHooks, showZoomedCursor ? 1 : 0);
@@ -392,21 +461,24 @@ internal static class Program
                         capture.DesktopHeight);
                 }
 
-                bool shellCandidate = _activeShellHwnd != nint.Zero && _magInitialized && (showZoomedCursor || _invertColors);
+                bool shellCandidate = _activeShellHwnd != nint.Zero && _magInitialized && (showZoomedCursor || _colorMode != 0);
                 if (!shellCandidate)
                 {
-                    // Peek cursor BEFORE blocking in DXGI AcquireNextFrame: when the OS hardware cursor
-                    // is hidden via MagShowSystemCursor(false), DXGI may not wake on mouse moves, so
-                    // sleeping 4 ms in AcquireNextFrame would add dead input lag to every mouse frame!
-                    bool mouseActive = (nowTicks - lastMouseMoveTicks) < 80;
-                    if (!mouseActive && GetCursorPos(out POINT peekCursor))
+                    if (capture.MonitorCount > 1 && GetCursorPos(out POINT monPt) &&
+                        capture.TrySwitchOutputForPoint(monPt.X, monPt.Y))
                     {
-                        mouseActive = peekCursor.X != lastPresCursorX || peekCursor.Y != lastPresCursorY;
+                        SetWindowPos(hwnd, HWND_TOPMOST, capture.OriginX, capture.OriginY, capture.DesktopWidth, capture.DesktopHeight, SWP_NOACTIVATE);
+                        camera.Resize(capture.DesktopWidth, capture.DesktopHeight);
+                        renderer.Resize(capture.DesktopWidth, capture.DesktopHeight);
+                        camera.RequestCenterOnTarget();
+                        hasPresentedFrame = false;
+                        lastPresDesktopVer = -1;
+                        controlPanel?.EnsureTopmost();
                     }
 
-                    // Only wait inside DXGI when both mouse and desktop are genuinely idle.
-                    bool canIdleWait = allowIdleWait && hasPresentedFrame && !camera.IsAnimating && capture.HasAcquiredFrame && !mouseActive;
-                    uint acquireTimeout = canIdleWait ? 4u : (capture.HasAcquiredFrame ? 0u : 8u);
+                    // Never block in DXGI AcquireNextFrame once the first desktop frame is available;
+                    // idle sleeping happens in MsgWaitForMultipleObjectsEx where mouse moves wake at 0 ms.
+                    uint acquireTimeout = capture.HasAcquiredFrame ? 0u : 16u;
                     capture.TryAcquireFrame(acquireTimeout, out _);
                 }
 
@@ -447,19 +519,38 @@ internal static class Program
                     float targetY = outMouseWorldY;
                     float comfortRatio = 1.0f;
 
-                    bool mouseMovedSinceFocus = mouseAnchorX != int.MinValue &&
-                        (outCursorScreenX != mouseAnchorX || outCursorScreenY != mouseAnchorY);
-                    if (mouseMovedSinceFocus)
+                    long currentZoomGen = Volatile.Read(ref _zoomActionGeneration);
+                    if (currentZoomGen != lastZoomGeneration)
                     {
+                        lastZoomGeneration = currentZoomGen;
                         preferCaretFocus = false;
+                        mouseAnchorX = outCursorScreenX;
+                        mouseAnchorY = outCursorScreenY;
                     }
+                    else
+                    {
+                        bool mouseMovedSinceFocus = mouseAnchorX != int.MinValue &&
+                            (outCursorScreenX != mouseAnchorX || outCursorScreenY != mouseAnchorY);
+                        if (mouseMovedSinceFocus)
+                        {
+                            preferCaretFocus = false;
+                        }
+                    }
+
+                    bool zoomSuppressingCaret = camera.IsAnimating ||
+                        (nowTicks - Volatile.Read(ref _lastZoomActionTicks)) < 500;
 
                     if (_cursorFocusEnabled &&
                         showZoomedCursor &&
                         focusTracker.TryGetFocusTarget(capture.OriginX, capture.OriginY, capture.DesktopWidth, capture.DesktopHeight,
                             out float focusWorldX, out float focusWorldY, out bool forceCenter, out long focusSeq))
                     {
-                        if (focusSeq != lastFocusSequence)
+                        if (zoomSuppressingCaret)
+                        {
+                            lastFocusSequence = focusSeq;
+                            preferCaretFocus = false;
+                        }
+                        else if (focusSeq != lastFocusSequence)
                         {
                             lastFocusSequence = focusSeq;
                             bool recentUserIntent = (nowTicks - Volatile.Read(ref _lastKeyboardOrClickTicks)) <= 450;
@@ -493,7 +584,7 @@ internal static class Program
 
                 SampleAndUpdateCamera(out float mouseWorldX, out float mouseWorldY, out int cursorScreenX, out int cursorScreenY, out bool smoothCursor);
 
-                bool useShellMagnifier = (showZoomedCursor || _invertColors) && _activeShellHwnd != nint.Zero && _magInitialized;
+                bool useShellMagnifier = (showZoomedCursor || _colorMode != 0) && _activeShellHwnd != nint.Zero && _magInitialized;
                 if (useShellMagnifier)
                 {
                     float magZoom = showZoomedCursor ? camera.Zoom : 1.0f;
@@ -515,7 +606,7 @@ internal static class Program
                     if (MagSetFullscreenTransform(magZoom, offsetX, offsetY))
                     {
                         _magFullscreenApplied = true;
-                        ApplyMagColorInvert(_invertColors);
+                        ApplyMagColorInvert(_colorMode is 1 or 2 or 3 or 5);
                         hasPresentedFrame = false;
                         if (!_overlayHiddenForShell)
                         {
@@ -566,6 +657,9 @@ internal static class Program
                     if (capture.HasAcquiredFrame)
                     {
                         bool drawCursor = showVectorCursor && !cursorOccluded;
+                        VectorCursorShape cursorShape = drawCursor
+                            ? cursorDetector.Detect(cursorScreenX, cursorScreenY, hwnd, _usedFallbackCursorHide)
+                            : VectorCursorShape.Arrow;
                         bool overlayVisible = IsWindowVisible(hwnd);
 
                         bool needsRender =
@@ -576,22 +670,47 @@ internal static class Program
                             MathF.Abs(camera.FocusX - lastPresFocusX) > 0.0005f ||
                             MathF.Abs(camera.FocusY - lastPresFocusY) > 0.0005f ||
                             MathF.Abs(camera.Zoom - lastPresZoom) > 0.0005f ||
-                            (drawCursor && (cursorScreenX != lastPresCursorX || cursorScreenY != lastPresCursorY)) ||
+                            (drawCursor && (cursorScreenX != lastPresCursorX || cursorScreenY != lastPresCursorY || cursorShape != lastPresCursorShape)) ||
                             drawCursor != lastPresShowCursor ||
                             MathF.Abs(_cursorSizeScale - lastPresCursorScale) > 0.001f ||
                             _invertCursor != lastPresInvertCursor ||
-                            _invertColors != lastPresInvertColors ||
+                            _colorMode != lastPresColorMode ||
+                            _mediaMode != lastPresMediaMode ||
                             MathF.Abs(_edgeSmoothing - lastPresEdgeSmoothing) > 0.001f ||
                             MathF.Abs(_gammaBoost - lastPresGamma) > 0.001f ||
                             _vectorTextEnabled != lastPresVectorText;
 
                         if (needsRender)
                         {
-                            // Wait strictly 1:1 with Present(1) so MaximumFrameLatency=1 never queues stale frames.
+                            if (hasPresentedFrame)
+                            {
+                                bool fastCursorOnly =
+                                    !camera.IsAnimating &&
+                                    capture.DesktopFrameVersion == lastPresDesktopVer &&
+                                    MathF.Abs(camera.FocusX - lastPresFocusX) < 0.0005f &&
+                                    MathF.Abs(camera.FocusY - lastPresFocusY) < 0.0005f &&
+                                    MathF.Abs(camera.Zoom - lastPresZoom) < 0.0005f;
+                                double minIntervalMs = fastCursorOnly ? 3.5 : 7.0;
+                                double elapsedMs = (stopwatch.Elapsed.TotalSeconds - lastPresentSeconds) * 1000.0;
+                                if (elapsedMs < minIntervalMs)
+                                {
+                                    if (allowIdleWait && (minIntervalMs - elapsedMs) >= 1.5)
+                                    {
+                                        Thread.Sleep(1);
+                                    }
+                                    else
+                                    {
+                                        Thread.Yield();
+                                    }
+                                    return;
+                                }
+                            }
+
+                            // Wait strictly 1:1 with MaximumFrameLatency=1 so at most one GPU frame sits in flight.
                             renderer.WaitForNextFrame();
 
-                            // Immediately after VSync release, grab the freshest desktop frame & cursor position
-                            // so input-to-photon latency stays at the 1-frame hardware minimum.
+                            // Immediately before rendering, grab the freshest desktop frame & cursor position
+                            // so input-to-photon latency stays minimal.
                             capture.TryAcquireFrame(0, out _);
                             SampleAndUpdateCamera(out mouseWorldX, out mouseWorldY, out cursorScreenX, out cursorScreenY, out smoothCursor);
                             cursorOverControlPanel = !showZoomedCursor &&
@@ -603,6 +722,9 @@ internal static class Program
                                  (lastUnmovableTopWindow != nint.Zero &&
                                   IsPointInExpandedWindowRect(lastUnmovableTopWindow, cursorScreenX, cursorScreenY, marginPx: 16)));
                             drawCursor = showVectorCursor && !cursorOccluded;
+                            cursorShape = drawCursor
+                                ? cursorDetector.Detect(cursorScreenX, cursorScreenY, hwnd, _usedFallbackCursorHide)
+                                : VectorCursorShape.Arrow;
 
                             if (!overlayVisible)
                             {
@@ -626,9 +748,12 @@ internal static class Program
                                 edgeSmoothing: _edgeSmoothing,
                                 cursorSizeScale: _cursorSizeScale,
                                 invertCursor: _invertCursor,
-                                invertColors: _invertColors,
+                                colorMode: _colorMode,
+                                mediaMode: _mediaMode,
+                                cursorShape: cursorShape,
                                 sampleFreshCursor: smoothCursor ? null : SampleFreshCursorDelegate);
 
+                            lastPresentSeconds = stopwatch.Elapsed.TotalSeconds;
                             lastPresDesktopVer = capture.DesktopFrameVersion;
                             lastPresFocusX = camera.FocusX;
                             lastPresFocusY = camera.FocusY;
@@ -636,15 +761,26 @@ internal static class Program
                             lastPresCursorX = cursorScreenX;
                             lastPresCursorY = cursorScreenY;
                             lastPresShowCursor = drawCursor;
+                            lastPresCursorShape = cursorShape;
                             lastPresCursorScale = _cursorSizeScale;
                             lastPresInvertCursor = _invertCursor;
-                            lastPresInvertColors = _invertColors;
+                            lastPresColorMode = _colorMode;
+                            lastPresMediaMode = _mediaMode;
                             lastPresEdgeSmoothing = _edgeSmoothing;
                             lastPresGamma = _gammaBoost;
                             lastPresVectorText = _vectorTextEnabled;
                             hasPresentedFrame = true;
 
                             UpdateCursorVisibility(drawCursor && capture.HasAcquiredFrame);
+                        }
+                        else if (allowIdleWait)
+                        {
+                            Volatile.Write(ref _mainThreadSleeping, 1);
+                            if (!drawCursor || !GetCursorPos(out POINT recheck) || (recheck.X == lastPresCursorX && recheck.Y == lastPresCursorY))
+                            {
+                                MsgWaitForMultipleObjectsEx(0, nint.Zero, 4, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                            }
+                            Volatile.Write(ref _mainThreadSleeping, 0);
                         }
                     }
                     else
@@ -750,7 +886,10 @@ internal static class Program
             }
             controlPanel?.CloseFromHost();
             _controlPanel = null;
+            _nvdaManager?.ShutdownOnHostExit(settings.NvdaCloseOnExit);
+            _nvdaManager = null;
             UninstallHooks();
+            _cursorDetector = null;
             _focusTracker = null;
             _renderer = null;
             UnregisterHotKeys(hwnd);
@@ -781,7 +920,7 @@ internal static class Program
         _mainThreadId = GetCurrentThreadId();
         _mouseHookProc = MouseHookCallback;
 
-        // Only install WH_MOUSE_LL (needed for Ctrl+Alt+Wheel zoom) on a dedicated message-only thread.
+        // Only install WH_MOUSE_LL (needed for Shift+Wheel zoom) on a dedicated message-only thread.
         // WH_KEYBOARD_LL is intentionally NOT installed so keyboard input is never intercepted synchronously.
         using ManualResetEventSlim ready = new(false);
         _hookThread = new Thread(() =>
@@ -827,22 +966,35 @@ internal static class Program
         if (nCode >= 0)
         {
             uint msg = (uint)wParam;
-            // Fast-path exit for WM_MOUSEMOVE (99.9% of calls at up to 1000 Hz) with zero extra P/Invokes.
+            // Fast-path exit for WM_MOUSEMOVE (99.9% of calls at up to 1000 Hz): only wake main loop if idle-sleeping.
+            if (msg == WM_MOUSEMOVE)
+            {
+                if (Volatile.Read(ref _mainThreadSleeping) != 0 &&
+                    Interlocked.Exchange(ref _mainThreadSleeping, 0) != 0)
+                {
+                    PostThreadMessage(_mainThreadId, WM_NULL, nint.Zero, nint.Zero);
+                }
+                return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+            }
+
             if (msg == WM_MOUSEWHEEL)
             {
-                if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
-                    (GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 &&
+                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                    (GetAsyncKeyState(VK_MENU) & 0x8000) == 0)
                 {
                     MSLLHOOKSTRUCT* hookStruct = (MSLLHOOKSTRUCT*)lParam;
                     short wheelDelta = unchecked((short)((hookStruct->mouseData >> 16) & 0xFFFF));
 
                     if (wheelDelta > 0)
                     {
+                        NotifyUserZoomAction();
                         _camera?.ZoomIn();
                         PostThreadMessage(_mainThreadId, WM_NULL, nint.Zero, nint.Zero);
                     }
                     else if (wheelDelta < 0)
                     {
+                        NotifyUserZoomAction();
                         _camera?.ZoomOut();
                         PostThreadMessage(_mainThreadId, WM_NULL, nint.Zero, nint.Zero);
                     }
@@ -910,6 +1062,10 @@ internal static class Program
             }
             _usedFallbackCursorHide = anySet;
             _systemCursorHidden = anySet;
+            if (anySet)
+            {
+                _cursorDetector?.RefreshSystemHandles();
+            }
         }
         else if (_systemCursorHidden)
         {
@@ -933,6 +1089,7 @@ internal static class Program
         {
             SystemParametersInfo(SPI_SETCURSORS, 0, nint.Zero, 0);
             _usedFallbackCursorHide = false;
+            _cursorDetector?.RefreshSystemHandles();
         }
 
         _systemCursorHidden = false;
@@ -949,18 +1106,27 @@ internal static class Program
         RegisterHotKey(hwnd, HOTKEY_EXIT, MOD_ALT | MOD_NOREPEAT, VK_ESCAPE);
         RegisterHotKey(hwnd, HOTKEY_ZOOM_RESET_CTRLALT_MAIN, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_0);
         RegisterHotKey(hwnd, HOTKEY_ZOOM_RESET_CTRLALT_NUMPAD, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_NUMPAD0);
-        RegisterHotKey(hwnd, HOTKEY_INVERT_COLORS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_I);
+        _invertHotkeyRegistered = RegisterHotKey(hwnd, HOTKEY_INVERT_COLORS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_I);
+        _ctrlLtZoomInRegistered = RegisterHotKey(hwnd, HOTKEY_ZOOM_IN_CTRL_LT, MOD_CONTROL | MOD_NOREPEAT, VK_OEM_102);
+        _ctrlShiftLtZoomOutRegistered = RegisterHotKey(hwnd, HOTKEY_ZOOM_OUT_CTRL_SHIFT_LT, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_OEM_102);
+        _invertBrightnessHotkeyRegistered = RegisterHotKey(hwnd, HOTKEY_INVERT_BRIGHTNESS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_H);
+        _nvdaHotkeyRegistered = RegisterHotKey(hwnd, HOTKEY_TOGGLE_NVDA, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_S);
     }
 
     private static void UnregisterHotKeys(nint hwnd)
     {
-        for (int id = HOTKEY_ZOOM_IN_MAIN; id <= HOTKEY_INVERT_COLORS; id++)
+        for (int id = HOTKEY_ZOOM_IN_MAIN; id <= HOTKEY_TOGGLE_NVDA; id++)
         {
             UnregisterHotKey(hwnd, id);
         }
+        _invertHotkeyRegistered = false;
+        _ctrlLtZoomInRegistered = false;
+        _ctrlShiftLtZoomOutRegistered = false;
+        _invertBrightnessHotkeyRegistered = false;
+        _nvdaHotkeyRegistered = false;
     }
 
-    private static nint WndProc(nint hwnd, uint msg, nint wParam, nint lParam)
+    private static unsafe nint WndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
         switch (msg)
         {
@@ -968,7 +1134,88 @@ internal static class Program
                 return HTTRANSPARENT;
 
             case WM_INPUT:
-                if (Volatile.Read(ref _isZoomedForHooks) != 0)
+                bool isKeyboardDown = true;
+                if ((!_invertHotkeyRegistered || !_invertBrightnessHotkeyRegistered || !_nvdaHotkeyRegistered || !_ctrlLtZoomInRegistered || !_ctrlShiftLtZoomOutRegistered) && lParam != nint.Zero)
+                {
+                    RAWINPUT_KEYBOARD raw = default;
+                    uint size = (uint)sizeof(RAWINPUT_KEYBOARD);
+                    if (GetRawInputData(lParam, RID_INPUT, &raw, ref size, (uint)sizeof(RAWINPUTHEADER)) != uint.MaxValue &&
+                        raw.header.dwType == RIM_TYPEKEYBOARD)
+                    {
+                        bool isKeyUp = (raw.keyboard.Flags & RI_KEY_BREAK) != 0;
+                        isKeyboardDown = !isKeyUp;
+                        if (!_invertHotkeyRegistered && raw.keyboard.VKey == VK_I)
+                        {
+                            if (isKeyUp)
+                            {
+                                _invertKeyDownLatched = false;
+                            }
+                            else if (!_invertKeyDownLatched &&
+                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                     (GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                            {
+                                _invertKeyDownLatched = true;
+                                ToggleColorFilterMode(ColorFilterMode.Invert);
+                            }
+                        }
+                        else if (!_invertBrightnessHotkeyRegistered && raw.keyboard.VKey == VK_H)
+                        {
+                            if (isKeyUp)
+                            {
+                                _invertBrightnessKeyDownLatched = false;
+                            }
+                            else if (!_invertBrightnessKeyDownLatched &&
+                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                     (GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                            {
+                                _invertBrightnessKeyDownLatched = true;
+                                ToggleColorFilterMode(ColorFilterMode.InvertBrightness);
+                            }
+                        }
+                        else if (!_nvdaHotkeyRegistered && raw.keyboard.VKey == VK_S)
+                        {
+                            if (isKeyUp)
+                            {
+                                _nvdaKeyDownLatched = false;
+                            }
+                            else if (!_nvdaKeyDownLatched &&
+                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                     (GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                            {
+                                _nvdaKeyDownLatched = true;
+                                _controlPanel?.ToggleNvdaFromHotkey();
+                            }
+                        }
+                        else if (raw.keyboard.VKey == VK_OEM_102)
+                        {
+                            if (isKeyUp)
+                            {
+                                _ltKeyDownLatched = false;
+                            }
+                            else if (!_ltKeyDownLatched &&
+                                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                     (GetAsyncKeyState(VK_MENU) & 0x8000) == 0)
+                            {
+                                bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                                if (shiftHeld && !_ctrlShiftLtZoomOutRegistered)
+                                {
+                                    _ltKeyDownLatched = true;
+                                    NotifyUserZoomAction();
+                                    _camera?.ZoomOut();
+                                }
+                                else if (!shiftHeld && !_ctrlLtZoomInRegistered)
+                                {
+                                    _ltKeyDownLatched = true;
+                                    NotifyUserZoomAction();
+                                    _camera?.ZoomIn();
+                                }
+                            }
+                        }
+                    }
+                }
+                bool modifierHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                                    (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                if (isKeyboardDown && Volatile.Read(ref _isZoomedForHooks) != 0 && !modifierHeld)
                 {
                     Volatile.Write(ref _lastKeyboardOrClickTicks, Environment.TickCount64);
                     _focusTracker?.NotifyKeyboardActivity();
@@ -981,21 +1228,31 @@ internal static class Program
                 {
                     case HOTKEY_ZOOM_IN_MAIN:
                     case HOTKEY_ZOOM_IN_NUMPAD:
+                    case HOTKEY_ZOOM_IN_CTRL_LT:
+                        NotifyUserZoomAction();
                         _camera?.ZoomIn();
                         break;
                     case HOTKEY_ZOOM_OUT_MAIN:
                     case HOTKEY_ZOOM_OUT_NUMPAD:
+                    case HOTKEY_ZOOM_OUT_CTRL_SHIFT_LT:
+                        NotifyUserZoomAction();
                         _camera?.ZoomOut();
                         break;
                     case HOTKEY_ZOOM_RESET_MAIN:
                     case HOTKEY_ZOOM_RESET_NUMPAD:
                     case HOTKEY_ZOOM_RESET_CTRLALT_MAIN:
                     case HOTKEY_ZOOM_RESET_CTRLALT_NUMPAD:
+                        NotifyUserZoomAction();
                         _camera?.ResetZoom();
                         break;
                     case HOTKEY_INVERT_COLORS:
-                        _invertColors = !_invertColors;
-                        _controlPanel?.SetInvertColors(_invertColors);
+                        ToggleColorFilterMode(ColorFilterMode.Invert);
+                        break;
+                    case HOTKEY_INVERT_BRIGHTNESS:
+                        ToggleColorFilterMode(ColorFilterMode.InvertBrightness);
+                        break;
+                    case HOTKEY_TOGGLE_NVDA:
+                        _controlPanel?.ToggleNvdaFromHotkey();
                         break;
                     case HOTKEY_EXIT:
                         _running = false;
@@ -1031,6 +1288,8 @@ internal static class Program
         "TaskSwitcherWnd",
         "ForegroundStaging"
     ];
+
+    private static long _lastCrossBandScanTicks;
 
     private static void UpdateShellPopupState(
         nint overlayHwnd,
@@ -1073,6 +1332,13 @@ internal static class Program
             _activeShellHwnd = fg;
             return;
         }
+
+        long nowTicks = Environment.TickCount64;
+        if (_activeShellHwnd == nint.Zero && nowTicks - _lastCrossBandScanTicks < 250)
+        {
+            return;
+        }
+        _lastCrossBandScanTicks = nowTicks;
 
         // 2) Cross-band lookup via FindWindowEx: on Windows 10/11, EnumWindows and GetWindow(GW_HWNDPREV)
         //    explicitly filter out ZBID_IMMERSIVE bands (StartMenuExperienceHost / SearchHost) for non-UIAccess
@@ -1471,6 +1737,33 @@ internal static class Program
         public nint hwndTarget;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTHEADER
+    {
+        public uint dwType;
+        public uint dwSize;
+        public nint hDevice;
+        public nint wParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWKEYBOARD
+    {
+        public ushort MakeCode;
+        public ushort Flags;
+        public ushort Reserved;
+        public ushort VKey;
+        public uint Message;
+        public uint ExtraInformation;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUT_KEYBOARD
+    {
+        public RAWINPUTHEADER header;
+        public RAWKEYBOARD keyboard;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint GetModuleHandle(string? lpModuleName);
 
@@ -1527,6 +1820,14 @@ internal static class Program
         [In] RAWINPUTDEVICE[] pRawInputDevices,
         uint uiNumDevices,
         uint cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern unsafe uint GetRawInputData(
+        nint hRawInput,
+        uint uiCommand,
+        void* pData,
+        ref uint pcbSize,
+        uint cbSizeHeader);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint MsgWaitForMultipleObjectsEx(
