@@ -1,6 +1,9 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace ZoomHost;
@@ -31,12 +34,16 @@ public partial class ControlPanelWindow : Window
     private readonly Action<float> _onGammaChanged;
     private readonly Action<float>? _onEdgeSmoothingChanged;
     private readonly Action<float>? _onMouseSizeChanged;
-    private readonly Action<bool>? _onInvertColorsChanged;
+    private readonly Action<int>? _onColorModeChanged;
+    private readonly Action<int>? _onMediaModeChanged;
     private readonly Action<bool>? _onInvertCursorChanged;
     private readonly Action<bool>? _onCursorFocusChanged;
+    private readonly Action<float[]>? _onEnabledZoomStepsChanged;
     private readonly Action _onExitRequested;
     private readonly Action? _onModalRenderFrame;
 
+    private readonly List<(float Step, CheckBox Box)> _zoomStepCheckBoxes = [];
+    private float[] _confirmedZoomSteps = [.. CameraController.DefaultZoomSteps];
     private HwndSource? _hwndSource;
     private float _lastDisplayedZoom = -1.0f;
     private string _lastStatusText = string.Empty;
@@ -44,8 +51,11 @@ public partial class ControlPanelWindow : Window
     private bool _inSizeMoveModalLoop;
 
     private readonly AppSettings _settings;
+    private readonly NvdaManager? _nvdaManager;
     private readonly DispatcherTimer _saveTimer;
+    private readonly DispatcherTimer _nvdaStatusTimer;
     private bool _applyingSettings;
+    private bool _nvdaBusy;
 
     public nint WindowHandle { get; private set; }
 
@@ -60,18 +70,24 @@ public partial class ControlPanelWindow : Window
         Action? onModalRenderFrame = null,
         Action<float>? onEdgeSmoothingChanged = null,
         Action<float>? onMouseSizeChanged = null,
-        Action<bool>? onInvertColorsChanged = null,
+        Action<int>? onColorModeChanged = null,
+        Action<int>? onMediaModeChanged = null,
         Action<bool>? onInvertCursorChanged = null,
         Action<bool>? onCursorFocusChanged = null,
+        Action<float[]>? onEnabledZoomStepsChanged = null,
+        NvdaManager? nvdaManager = null,
         AppSettings? settings = null)
     {
         _settings = settings ?? new AppSettings();
+        _nvdaManager = nvdaManager;
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
         _saveTimer.Tick += (_, _) =>
         {
             _saveTimer.Stop();
             _settings.Save();
         };
+        _nvdaStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        _nvdaStatusTimer.Tick += (_, _) => RefreshNvdaStatus();
 
         _ownerHwnd = ownerHwnd;
         _onZoomIn = onZoomIn;
@@ -81,15 +97,19 @@ public partial class ControlPanelWindow : Window
         _onGammaChanged = onGammaChanged;
         _onEdgeSmoothingChanged = onEdgeSmoothingChanged;
         _onMouseSizeChanged = onMouseSizeChanged;
-        _onInvertColorsChanged = onInvertColorsChanged;
+        _onColorModeChanged = onColorModeChanged;
+        _onMediaModeChanged = onMediaModeChanged;
         _onInvertCursorChanged = onInvertCursorChanged;
         _onCursorFocusChanged = onCursorFocusChanged;
+        _onEnabledZoomStepsChanged = onEnabledZoomStepsChanged;
         _onExitRequested = onExitRequested;
         _onModalRenderFrame = onModalRenderFrame;
 
         _applyingSettings = true; // XAML default values must not overwrite the loaded settings
         InitializeComponent();
+        BuildZoomStepCheckBoxes();
         ApplySettings();
+        _nvdaStatusTimer.Start();
         LocationChanged += (_, _) =>
         {
             if (WindowState == WindowState.Normal && double.IsFinite(Left) && double.IsFinite(Top))
@@ -120,18 +140,29 @@ public partial class ControlPanelWindow : Window
             GammaSlider.Value = _settings.Gamma;
             MouseSizeSlider.Value = _settings.MouseSize;
             VectorTextEnabledCheckBox.IsChecked = _settings.VectorText;
-            InvertColorsCheckBox.IsChecked = _settings.InvertColors;
+            ColorModeComboBox.SelectedIndex = Math.Clamp(_settings.ColorMode, 0, 5);
+            MediaModeComboBox.SelectedIndex = Math.Clamp(_settings.MediaMode, 0, 2);
             InvertCursorCheckBox.IsChecked = _settings.InvertCursor;
             CursorFocusCheckBox.IsChecked = _settings.CursorFocus;
+            NvdaAutoStartCheckBox.IsChecked = _settings.NvdaAutoStart;
+            NvdaCloseOnExitCheckBox.IsChecked = _settings.NvdaCloseOnExit;
+            RefreshNvdaStatus();
+
+            _confirmedZoomSteps = _settings.GetEffectiveZoomSteps();
+            SetZoomStepCheckBoxes(_confirmedZoomSteps);
+            UpdateZoomStepsSummary();
+            UpdateZoomStepsPendingUi();
 
             // Forward explicitly: no change event fires when a value equals the XAML default.
             _onEdgeSmoothingChanged?.Invoke((float)(_settings.EdgeSmoothing / 100.0));
             _onGammaChanged?.Invoke((float)(_settings.Gamma / 100.0));
             _onMouseSizeChanged?.Invoke((float)(_settings.MouseSize / 100.0));
             _onVectorTextToggled?.Invoke(_settings.VectorText);
-            _onInvertColorsChanged?.Invoke(_settings.InvertColors);
+            _onColorModeChanged?.Invoke(_settings.ColorMode);
+            _onMediaModeChanged?.Invoke(_settings.MediaMode);
             _onInvertCursorChanged?.Invoke(_settings.InvertCursor);
             _onCursorFocusChanged?.Invoke(_settings.CursorFocus);
+            _onEnabledZoomStepsChanged?.Invoke([.. _confirmedZoomSteps]);
 
             if (_settings.PanelCollapsed)
             {
@@ -218,6 +249,7 @@ public partial class ControlPanelWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _nvdaStatusTimer.Stop();
         if (_inSizeMoveModalLoop && WindowHandle != nint.Zero)
         {
             KillTimer(WindowHandle, MODAL_RENDER_TIMER_ID);
@@ -286,14 +318,17 @@ public partial class ControlPanelWindow : Window
 
     public void UpdateZoomDisplay(float zoom)
     {
-        if (MathF.Abs(zoom - _lastDisplayedZoom) < 0.05f)
+        if (MathF.Abs(zoom - _lastDisplayedZoom) < 0.01f)
         {
             return;
         }
 
         _lastDisplayedZoom = zoom;
-        ZoomValueText.Text = $"Zoom: {zoom:F1}x";
-        CompactZoomText.Text = $"{zoom:F1}x";
+        string formatted = MathF.Abs(zoom * 10.0f - MathF.Round(zoom * 10.0f)) > 0.05f
+            ? zoom.ToString("F2", CultureInfo.InvariantCulture)
+            : zoom.ToString("F1", CultureInfo.InvariantCulture);
+        ZoomValueText.Text = $"Zoom: {formatted}x";
+        CompactZoomText.Text = $"{formatted}x";
     }
 
     public void UpdateHookStatus(string statusLine)
@@ -329,7 +364,9 @@ public partial class ControlPanelWindow : Window
         }
 
         double val = e.NewValue;
-        GammaValueText.Text = val < 0.5 ? "0 (Normal)" : $"+{val:0}";
+        GammaValueText.Text = Math.Abs(val) < 0.5
+            ? "0 (Normal)"
+            : (val > 0 ? $"+{val:0}" : $"{val:0}");
         _onGammaChanged?.Invoke((float)(val / 100.0));
         Remember(() => _settings.Gamma = val);
     }
@@ -360,9 +397,10 @@ public partial class ControlPanelWindow : Window
         Remember(() => _settings.MouseSize = val);
     }
 
-    public void SetInvertColors(bool enabled)
+    public void SetColorMode(int mode)
     {
-        if (InvertColorsCheckBox.IsChecked == enabled)
+        int clamped = Math.Clamp(mode, 0, 5);
+        if (ColorModeComboBox.SelectedIndex == clamped)
         {
             return;
         }
@@ -370,21 +408,46 @@ public partial class ControlPanelWindow : Window
         _applyingSettings = true;
         try
         {
-            InvertColorsCheckBox.IsChecked = enabled;
+            ColorModeComboBox.SelectedIndex = clamped;
         }
         finally
         {
             _applyingSettings = false;
         }
 
-        Remember(() => _settings.InvertColors = enabled);
+        Remember(() =>
+        {
+            _settings.ColorMode = clamped;
+            _settings.InvertColors = clamped == 1;
+        });
     }
 
-    private void InvertColors_Changed(object sender, RoutedEventArgs e)
+    private void ColorModeComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        bool on = InvertColorsCheckBox.IsChecked == true;
-        _onInvertColorsChanged?.Invoke(on);
-        Remember(() => _settings.InvertColors = on);
+        if (ColorModeComboBox is null || ColorModeComboBox.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        int mode = Math.Clamp(ColorModeComboBox.SelectedIndex, 0, 5);
+        _onColorModeChanged?.Invoke(mode);
+        Remember(() =>
+        {
+            _settings.ColorMode = mode;
+            _settings.InvertColors = mode == 1;
+        });
+    }
+
+    private void MediaModeComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (MediaModeComboBox is null || MediaModeComboBox.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        int mode = Math.Clamp(MediaModeComboBox.SelectedIndex, 0, 2);
+        _onMediaModeChanged?.Invoke(mode);
+        Remember(() => _settings.MediaMode = mode);
     }
 
     private void InvertCursor_Changed(object sender, RoutedEventArgs e)
@@ -401,9 +464,249 @@ public partial class ControlPanelWindow : Window
         Remember(() => _settings.CursorFocus = on);
     }
 
+    public void RefreshNvdaStatus()
+    {
+        if (_nvdaBusy || _nvdaManager is null || NvdaEnabledCheckBox is null || NvdaStatusText is null)
+        {
+            return;
+        }
+
+        bool isRunning = _nvdaManager.IsRunning();
+        if (NvdaEnabledCheckBox.IsChecked != isRunning)
+        {
+            bool prevApplying = _applyingSettings;
+            _applyingSettings = true;
+            try
+            {
+                NvdaEnabledCheckBox.IsChecked = isRunning;
+            }
+            finally
+            {
+                _applyingSettings = prevApplying;
+            }
+        }
+
+        NvdaStatusText.Text = _nvdaManager.GetStatusText(isRunning, isBusy: false);
+    }
+
+    public async void ToggleNvdaFromHotkey()
+    {
+        if (_nvdaManager is null || _nvdaBusy)
+        {
+            return;
+        }
+
+        await SetNvdaEnabledAsync(!_nvdaManager.IsRunning());
+    }
+
+    private async void NvdaEnabledCheckBox_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applyingSettings || _nvdaManager is null || _nvdaBusy)
+        {
+            return;
+        }
+
+        await SetNvdaEnabledAsync(NvdaEnabledCheckBox.IsChecked == true);
+    }
+
+    private async Task SetNvdaEnabledAsync(bool enable)
+    {
+        if (_nvdaManager is null || _nvdaBusy)
+        {
+            return;
+        }
+
+        _nvdaBusy = true;
+        NvdaEnabledCheckBox.IsEnabled = false;
+        NvdaStatusText.Text = _nvdaManager.GetStatusText(isRunning: !enable, isBusy: true);
+        try
+        {
+            await _nvdaManager.SetEnabledAsync(enable);
+        }
+        finally
+        {
+            _nvdaBusy = false;
+            NvdaEnabledCheckBox.IsEnabled = true;
+            RefreshNvdaStatus();
+        }
+    }
+
+    private void NvdaAutoStart_Changed(object sender, RoutedEventArgs e)
+    {
+        bool on = NvdaAutoStartCheckBox.IsChecked == true;
+        Remember(() => _settings.NvdaAutoStart = on);
+    }
+
+    private void NvdaCloseOnExit_Changed(object sender, RoutedEventArgs e)
+    {
+        bool on = NvdaCloseOnExitCheckBox.IsChecked == true;
+        Remember(() => _settings.NvdaCloseOnExit = on);
+    }
+
     private void ZoomIn_Click(object sender, RoutedEventArgs e) => _onZoomIn();
     private void ZoomOut_Click(object sender, RoutedEventArgs e) => _onZoomOut();
     private void ResetZoom_Click(object sender, RoutedEventArgs e) => _onResetZoom();
+
+    private void BuildZoomStepCheckBoxes()
+    {
+        _zoomStepCheckBoxes.Clear();
+        ZoomStepsGrid.Children.Clear();
+        SolidColorBrush fgBrush = new(Color.FromRgb(0xE2, 0xE8, 0xF0));
+        fgBrush.Freeze();
+
+        foreach (float step in CameraController.AllZoomSteps)
+        {
+            CheckBox cb = new()
+            {
+                Content = FormatZoomStepLabel(step),
+                Foreground = fgBrush,
+                FontSize = 12,
+                FontWeight = FontWeights.Normal,
+                Margin = new Thickness(0, 2, 4, 2)
+            };
+            cb.Checked += ZoomStepCheckBox_Changed;
+            cb.Unchecked += ZoomStepCheckBox_Changed;
+            _zoomStepCheckBoxes.Add((step, cb));
+            ZoomStepsGrid.Children.Add(cb);
+        }
+    }
+
+    private static string FormatZoomStepLabel(float step)
+    {
+        if (MathF.Abs(step * 10.0f - MathF.Round(step * 10.0f)) > 0.05f)
+        {
+            return $"{step.ToString("0.##", CultureInfo.InvariantCulture)}x";
+        }
+        return step < 10.0f
+            ? $"{step.ToString("F1", CultureInfo.InvariantCulture)}x"
+            : $"{step.ToString("0", CultureInfo.InvariantCulture)}x";
+    }
+
+    private void SetZoomStepCheckBoxes(float[] activeSteps)
+    {
+        foreach ((float step, CheckBox cb) in _zoomStepCheckBoxes)
+        {
+            cb.IsChecked = activeSteps.Any(s => MathF.Abs(s - step) <= 0.01f);
+        }
+    }
+
+    private void UpdateZoomStepsSummary()
+    {
+        if (_confirmedZoomSteps.Length <= 4)
+        {
+            string labels = string.Join(", ", _confirmedZoomSteps.Select(FormatZoomStepLabel));
+            ZoomStepsSummaryText.Text = string.IsNullOrEmpty(labels) ? "Keine Zoomstufe" : labels;
+        }
+        else
+        {
+            ZoomStepsSummaryText.Text = $"{_confirmedZoomSteps.Length} Zoomstufen aktiv";
+        }
+        ZoomStepsArrowText.Text = ZoomStepsMenuPanel.Visibility == Visibility.Visible ? "▴" : "▾";
+    }
+
+    private float[] GetCheckedZoomSteps() =>
+        _zoomStepCheckBoxes
+            .Where(item => item.Box.IsChecked == true)
+            .Select(item => item.Step)
+            .ToArray();
+
+    private void UpdateZoomStepsPendingUi()
+    {
+        int selectedCount = _zoomStepCheckBoxes.Count(item => item.Box.IsChecked == true);
+        ZoomStepsConfirmButton.IsEnabled = selectedCount > 0;
+        ZoomStepsHintText.Visibility = selectedCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ZoomStepCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_applyingSettings)
+        {
+            return;
+        }
+
+        UpdateZoomStepsPendingUi();
+    }
+
+    private void ToggleZoomStepsMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (ZoomStepsMenuPanel.Visibility == Visibility.Visible)
+        {
+            ZoomStepsCancel_Click(sender, e);
+            return;
+        }
+
+        _applyingSettings = true;
+        try
+        {
+            SetZoomStepCheckBoxes(_confirmedZoomSteps);
+        }
+        finally
+        {
+            _applyingSettings = false;
+        }
+
+        ZoomStepsMenuPanel.Visibility = Visibility.Visible;
+        UpdateZoomStepsPendingUi();
+        UpdateZoomStepsSummary();
+    }
+
+    private void ZoomStepsDefault_Click(object sender, RoutedEventArgs e) =>
+        SetPendingZoomStepsPreset(CameraController.DefaultZoomSteps);
+
+    private void ZoomStepsAll_Click(object sender, RoutedEventArgs e) =>
+        SetPendingZoomStepsPreset(CameraController.AllZoomSteps);
+
+    private void ZoomStepsClear_Click(object sender, RoutedEventArgs e) =>
+        SetPendingZoomStepsPreset([]);
+
+    private void SetPendingZoomStepsPreset(float[] preset)
+    {
+        _applyingSettings = true;
+        try
+        {
+            SetZoomStepCheckBoxes(preset);
+        }
+        finally
+        {
+            _applyingSettings = false;
+        }
+
+        UpdateZoomStepsPendingUi();
+    }
+
+    private void ZoomStepsConfirm_Click(object sender, RoutedEventArgs e)
+    {
+        float[] selected = GetCheckedZoomSteps();
+        if (selected.Length == 0)
+        {
+            UpdateZoomStepsPendingUi();
+            return;
+        }
+
+        _confirmedZoomSteps = selected;
+        _onEnabledZoomStepsChanged?.Invoke([.. _confirmedZoomSteps]);
+        Remember(() => _settings.EnabledZoomSteps = _confirmedZoomSteps.Select(s => (double)s).ToList());
+        ZoomStepsMenuPanel.Visibility = Visibility.Collapsed;
+        UpdateZoomStepsPendingUi();
+        UpdateZoomStepsSummary();
+    }
+
+    private void ZoomStepsCancel_Click(object sender, RoutedEventArgs e)
+    {
+        _applyingSettings = true;
+        try
+        {
+            SetZoomStepCheckBoxes(_confirmedZoomSteps);
+        }
+        finally
+        {
+            _applyingSettings = false;
+        }
+
+        ZoomStepsMenuPanel.Visibility = Visibility.Collapsed;
+        UpdateZoomStepsPendingUi();
+        UpdateZoomStepsSummary();
+    }
 
     private void VectorTextEnabled_Changed(object sender, RoutedEventArgs e)
     {

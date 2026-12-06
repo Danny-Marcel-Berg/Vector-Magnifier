@@ -7,7 +7,9 @@
         WindowStyle="SingleBorderWindow"
         ResizeMode="CanMinimize"
         Background="#FF16181E"
-        ShowInTaskbar="True">
+        ShowInTaskbar="True"
+        TextOptions.TextRenderingMode="Grayscale"
+        TextOptions.TextFormattingMode="Ideal">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled"
@@ -48,6 +50,7 @@
                     <Button x:Name="CollapseButton"
                             Grid.Column="2"
                             Content="▾"
+                            AutomationProperties.Name="Einstellungen ein- oder ausklappen"
                             Width="28"
                             Height="24"
                             FontSize="12"
@@ -80,6 +83,7 @@
 
                             <Button Grid.Column="0"
                                     Content="-"
+                                    AutomationProperties.Name="Verkleinern"
                                     ToolTip="Verkleinern"
                                     Height="30"
                                     FontSize="16"
@@ -91,6 +95,7 @@
 
                             <Button Grid.Column="2"
                                     Content="+"
+                                    AutomationProperties.Name="Vergrößern"
                                     ToolTip="Vergrößern"
                                     Height="30"
                                     FontSize="16"
@@ -109,6 +114,137 @@
                                     BorderBrush="#FF3B4254"
                                     Click="ResetZoom_Click"/>
                         </Grid>
+
+                        <TextBlock Text="Zoomstufen-Auswahl (Dropdown):"
+                                   Foreground="#FFCBD5E1"
+                                   FontWeight="Normal"
+                                   FontSize="12"
+                                   Margin="0,0,0,3"/>
+
+                        <Button x:Name="ZoomStepsMenuToggleButton"
+                                Height="30"
+                                HorizontalContentAlignment="Stretch"
+                                Padding="10,0"
+                                Margin="0,0,0,6"
+                                Background="#FFE2E8F0"
+                                BorderBrush="#FF94A3B8"
+                                ToolTip="Zoomstufen im Dropdown auswählen und mit Bestätigen übernehmen"
+                                Click="ToggleZoomStepsMenu_Click">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="ZoomStepsSummaryText"
+                                           Text="18 Zoomstufen aktiv"
+                                           Foreground="#FF0F172A"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"/>
+                                <TextBlock x:Name="ZoomStepsArrowText"
+                                           Grid.Column="1"
+                                           Text="▾"
+                                           Foreground="#FF0F172A"
+                                           FontSize="12"
+                                           FontWeight="Bold"
+                                           VerticalAlignment="Center"
+                                           Margin="8,0,0,0"/>
+                            </Grid>
+                        </Button>
+
+                        <Border x:Name="ZoomStepsMenuPanel"
+                                Visibility="Collapsed"
+                                Background="#FF1E222B"
+                                BorderBrush="#FF323846"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="8"
+                                Margin="0,0,0,8">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="4"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="4"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Auswahl:"
+                                               Foreground="#FFCBD5E1"
+                                               FontSize="11"
+                                               FontWeight="Normal"
+                                               VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1"
+                                            Content="Standard"
+                                            Padding="7,2"
+                                            FontSize="11"
+                                            FontWeight="Normal"
+                                            Background="#FF252A36"
+                                            Foreground="#FFF5F7FA"
+                                            BorderBrush="#FF3B4254"
+                                            Click="ZoomStepsDefault_Click"/>
+                                    <Button Grid.Column="3"
+                                            Content="Alle"
+                                            Padding="7,2"
+                                            FontSize="11"
+                                            FontWeight="Normal"
+                                            Background="#FF252A36"
+                                            Foreground="#FFF5F7FA"
+                                            BorderBrush="#FF3B4254"
+                                            Click="ZoomStepsAll_Click"/>
+                                    <Button Grid.Column="5"
+                                            Content="Keine"
+                                            Padding="7,2"
+                                            FontSize="11"
+                                            FontWeight="Normal"
+                                            Background="#FF252A36"
+                                            Foreground="#FFF5F7FA"
+                                            BorderBrush="#FF3B4254"
+                                            Click="ZoomStepsClear_Click"/>
+                                </Grid>
+
+                                <UniformGrid x:Name="ZoomStepsGrid"
+                                             Columns="3"
+                                             Margin="0,4,0,6"/>
+
+                                <TextBlock x:Name="ZoomStepsHintText"
+                                           Text="Bitte mindestens 1 Zoomstufe auswählen."
+                                           Foreground="#FFFBBF24"
+                                           FontSize="11"
+                                           FontWeight="Normal"
+                                           Visibility="Collapsed"
+                                           Margin="0,0,0,6"/>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="1.3*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0"
+                                            Content="Abbrechen"
+                                            Height="28"
+                                            FontSize="12"
+                                            FontWeight="Normal"
+                                            Background="#FF252A36"
+                                            Foreground="#FFF5F7FA"
+                                            BorderBrush="#FF3B4254"
+                                            Click="ZoomStepsCancel_Click"/>
+                                    <Button x:Name="ZoomStepsConfirmButton"
+                                            Grid.Column="2"
+                                            Content="Bestätigen"
+                                            Height="28"
+                                            FontSize="12"
+                                            FontWeight="SemiBold"
+                                            Background="#FF2563EB"
+                                            Foreground="#FFFFFFFF"
+                                            BorderBrush="#FF3B82F6"
+                                            Click="ZoomStepsConfirm_Click"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
 
                         <!-- UI-Größe (100% - 250%) -->
                         <Grid Margin="0,2,0,4">
@@ -139,10 +275,11 @@
                                 Margin="0,0,0,6"
                                 ValueChanged="UiScaleSlider_ValueChanged"/>
 
-                        <TextBlock Text="Alt++ / Alt+- • Strg+Alt+Mausrad • Strg+Alt+0 • Strg+Alt+I"
+                        <TextBlock Text="Alt++ / Alt+- • Strg+&lt; / Strg+Umschalt+&lt; • Umschalt+Mausrad • Strg+Alt+0 • Strg+Alt+I / H / S (NVDA)"
                                    Foreground="#FF8B94A7"
                                    FontSize="11"
-                                   FontWeight="Normal"/>
+                                   FontWeight="Normal"
+                                   TextWrapping="Wrap"/>
                     </StackPanel>
                 </GroupBox>
 
@@ -198,7 +335,7 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Text-Gamma (0 = Normal)"
+                            <TextBlock Text="Strichstärke / Text-Gamma"
                                        Foreground="#FFE2E8F0"
                                        FontWeight="Normal"
                                        FontSize="12"
@@ -212,14 +349,14 @@
                                        VerticalAlignment="Center"/>
                         </Grid>
                         <Slider x:Name="GammaSlider"
-                                Minimum="0"
+                                Minimum="-50"
                                 Maximum="100"
                                 Value="0"
                                 TickFrequency="1"
                                 IsSnapToTickEnabled="True"
                                 SmallChange="1"
-                                LargeChange="5"
-                                ToolTip="0 = normaler Text-Gamma; höher = minimal verstärkter Gamma-Wert nur für Text (Gesamtbild unverändert)"
+                                LargeChange="10"
+                                ToolTip="0 = Normal; negativ (-50) = feinere/dünnere Schrift (mehr Luft bei fetter oder heller Schrift); positiv (+100) = kräftigere Schrift"
                                 ValueChanged="GammaSlider_ValueChanged"/>
                     </StackPanel>
                 </GroupBox>
@@ -240,16 +377,45 @@
                                   FontSize="12"
                                   Checked="VectorTextEnabled_Changed"
                                   Unchecked="VectorTextEnabled_Changed"/>
-                        <CheckBox x:Name="InvertColorsCheckBox"
-                                  Content="Farben invertieren (Strg+Alt+I)"
-                                  IsChecked="False"
-                                  Foreground="#FFE2E8F0"
-                                  FontWeight="Normal"
+                        <TextBlock Text="Farb- &amp; Lesemodus (Strg+Alt+I / Strg+Alt+H):"
+                                   Foreground="#FFCBD5E1"
+                                   FontWeight="Normal"
+                                   FontSize="12"
+                                   Margin="0,8,0,0"/>
+                        <ComboBox x:Name="ColorModeComboBox"
+                                  SelectedIndex="0"
+                                  Background="#FFE2E8F0"
+                                  Foreground="#FF0F172A"
                                   FontSize="12"
-                                  Margin="0,6,0,0"
-                                  ToolTip="Invertiert alle Bildschirmfarben (Weiß wird Schwarz, Schwarz wird Weiß) – auch per Strg+Alt+I umschaltbar"
-                                  Checked="InvertColors_Changed"
-                                  Unchecked="InvertColors_Changed"/>
+                                  FontWeight="SemiBold"
+                                  Margin="0,3,0,0"
+                                  ToolTip="Farb- und Lesefilter (z. B. Helligkeit umkehren mit erhaltenen Farben, Gelb auf Schwarz oder Sepia)"
+                                  SelectionChanged="ColorModeComboBox_SelectionChanged">
+                            <ComboBoxItem Content="Normal" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Invertiert (Schwarz/Weiß)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Gelb auf Schwarz (Lesemodus)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Weiß auf Blau (Lesemodus)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Sepia (Blendschutz)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Helligkeit umkehren (Farben behalten)" Foreground="#FF0F172A"/>
+                        </ComboBox>
+                        <TextBlock Text="Bilder &amp; Videos:"
+                                   Foreground="#FFCBD5E1"
+                                   FontWeight="Normal"
+                                   FontSize="12"
+                                   Margin="0,8,0,0"/>
+                        <ComboBox x:Name="MediaModeComboBox"
+                                  SelectedIndex="0"
+                                  Background="#FFE2E8F0"
+                                  Foreground="#FF0F172A"
+                                  FontSize="12"
+                                  FontWeight="SemiBold"
+                                  Margin="0,3,0,0"
+                                  ToolTip="Steuert die automatische Bild/Video-Erkennung (Sharp-Bilinear vs. Glättung)"
+                                  SelectionChanged="MediaModeComboBox_SelectionChanged">
+                            <ComboBoxItem Content="Auto (Bild/Video nativ)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Immer nativ (Sharp-Bilinear)" Foreground="#FF0F172A"/>
+                            <ComboBoxItem Content="Aus (alles glätten)" Foreground="#FF0F172A"/>
+                        </ComboBox>
                         <TextBlock x:Name="HookStatusText"
                                    Text="Hook-Status: Bereit | Empfangene Texte: 0"
                                    Foreground="#FF94A3B8"
@@ -312,6 +478,52 @@
                                   ToolTip="Fokussiert die Lupe direkt auf aktive Eingabefelder, den Word-Textcursor und aktive Excel-Zellen"
                                   Checked="CursorFocus_Changed"
                                   Unchecked="CursorFocus_Changed"/>
+                    </StackPanel>
+                </GroupBox>
+
+                <!-- Sektion 5: Sprachausgabe (NVDA) -->
+                <GroupBox Header="Sprachausgabe (NVDA)"
+                          Foreground="#FFE2E8F0"
+                          BorderBrush="#FF323846"
+                          FontWeight="SemiBold"
+                          Padding="8,8,8,6"
+                          Margin="0,0,0,12">
+                    <StackPanel>
+                        <CheckBox x:Name="NvdaEnabledCheckBox"
+                                  Content="NVDA aktiv (Strg+Alt+S)"
+                                  IsChecked="False"
+                                  Foreground="#FFE2E8F0"
+                                  FontWeight="SemiBold"
+                                  FontSize="12"
+                                  ToolTip="Startet oder beendet den NVDA-Screenreader (nutzt bevorzugt portables NVDA vom USB-Stick)"
+                                  Click="NvdaEnabledCheckBox_Click"/>
+                        <CheckBox x:Name="NvdaAutoStartCheckBox"
+                                  Content="Beim Start automatisch einschalten"
+                                  IsChecked="False"
+                                  Foreground="#FFE2E8F0"
+                                  FontWeight="Normal"
+                                  FontSize="12"
+                                  Margin="0,6,0,0"
+                                  ToolTip="Startet NVDA automatisch mit ZoomHost"
+                                  Checked="NvdaAutoStart_Changed"
+                                  Unchecked="NvdaAutoStart_Changed"/>
+                        <CheckBox x:Name="NvdaCloseOnExitCheckBox"
+                                  Content="Beim Beenden von ZoomHost mit schließen"
+                                  IsChecked="True"
+                                  Foreground="#FFE2E8F0"
+                                  FontWeight="Normal"
+                                  FontSize="12"
+                                  Margin="0,5,0,0"
+                                  ToolTip="Beendet NVDA sauber mit, wenn ZoomHost geschlossen wird (wichtig zum sicheren Entfernen des USB-Sticks)"
+                                  Checked="NvdaCloseOnExit_Changed"
+                                  Unchecked="NvdaCloseOnExit_Changed"/>
+                        <TextBlock x:Name="NvdaStatusText"
+                                   Text="Status: Prüfe..."
+                                   Foreground="#FF94A3B8"
+                                   FontSize="11"
+                                   FontWeight="Normal"
+                                   TextWrapping="Wrap"
+                                   Margin="0,6,0,0"/>
                     </StackPanel>
                 </GroupBox>
 

@@ -36,8 +36,13 @@ echo Starte ZoomHost...
 echo Hotkeys:
 echo   Alt + Plus            : Heranzoomen
 echo   Alt + Minus           : Herauszoomen
-echo   Strg + Alt + Mausrad  : Zoomen
+echo   Strg + ^<              : Heranzoomen
+echo   Strg + Umschalt + ^<   : Herauszoomen
+echo   Umschalt + Mausrad    : Zoomen
 echo   Alt + 0               : Reset auf 1.0x
+echo   Strg + Alt + I        : Invertiert-Modus an/aus
+echo   Strg + Alt + H        : Helligkeit umkehren (Farben behalten)
+echo   Strg + Alt + S        : NVDA Sprachausgabe an/aus
 echo   Alt + Esc             : Beenden
 echo.
 
